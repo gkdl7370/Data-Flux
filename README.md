@@ -98,3 +98,14 @@ git clone [https://github.com/gkdl7370/Data-Flux.git](https://github.com/gkdl737
 
 # 3. 애플리케이션 실행
 java -jar target/Data-Flux-0.0.1-SNAPSHOT.jar
+```
+
+---
+
+## 최근 정리한 부분
+
+실제 업무 데이터에 적용할 때 다시 확인해야 할 기준을 조금 더 명확히 정리했습니다.
+
+- `DataDecompositionProcessorTest`를 추가해 원본 1행이 시간대별 `DataPoint`로 분해되는 흐름을 검증했습니다.
+- GitHub Actions CI를 추가해 push/pull request 시 테스트가 실행되도록 했습니다.
+- 대용량 처리 결과를 다시 비교하기 위한 기준은 [벤치마크 정리 노트](docs/benchmark.md)에 정리했습니다.

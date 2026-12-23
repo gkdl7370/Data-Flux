@@ -1,59 +1,123 @@
 package com.flux.batch.reader;
 
 import com.flux.dto.DataPacket;
-import org.apache.poi.ss.usermodel.*;
-import org.springframework.batch.item.ItemReader;
+import org.apache.poi.openxml4j.opc.OPCPackage;
+import org.apache.poi.openxml4j.opc.PackageAccess;
+import org.apache.poi.ss.util.CellReference;
+import org.apache.poi.xssf.eventusermodel.XSSFReader;
+import org.apache.poi.xssf.model.SharedStrings;
+import org.springframework.batch.core.configuration.annotation.StepScope;
+import org.springframework.batch.item.support.AbstractItemCountingItemStreamItemReader;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.io.File;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamReader;
+import java.io.InputStream;
 import java.util.ArrayList;
-import java.util.Iterator;
-import java.util.List;
+import java.util.Collections;
 
 @Component
-public class ExcelItemReader implements ItemReader<DataPacket> {
-    private Iterator<Row> rowIterator;
-    // 엑셀의 숫자/날짜 포맷을 문자로 안전하게 변환해주는 도구
-    private final DataFormatter dataFormatter = new DataFormatter();
+@StepScope
+public class ExcelItemReader extends AbstractItemCountingItemStreamItemReader<DataPacket> {
+    private final String filePath;
+    private final boolean header;
+    private OPCPackage workbook;
+    private InputStream sheet;
+    private XMLStreamReader xml;
+    private SharedStrings strings;
 
-    public ExcelItemReader() {}
-
-    public void setFilePath(String filePath) throws Exception {
-        Workbook workbook = WorkbookFactory.create(new File(filePath));
-        Sheet sheet = workbook.getSheetAt(0);
-        this.rowIterator = sheet.iterator();
-        if (rowIterator.hasNext()) rowIterator.next(); // 헤더 스킵
+    public ExcelItemReader(@Value("#{jobParameters['filePath']}") String filePath,
+                           @Value("#{jobParameters['header'] ?: 'false'}") boolean header) {
+        setName("excelItemReader");
+        this.filePath = filePath;
+        this.header = header;
     }
 
     @Override
-    public DataPacket read() {
-        if (rowIterator != null && rowIterator.hasNext()) {
-            Row row = rowIterator.next();
+    protected void doOpen() throws Exception {
+        if (filePath == null || filePath.isBlank()) throw new IllegalStateException("filePath is required");
+        workbook = OPCPackage.open(filePath, PackageAccess.READ);
+        try {
+            XSSFReader reader = new XSSFReader(workbook, true);
+            strings = reader.getSharedStringsTable();
+            sheet = reader.getSheetsData().next();
+            XMLInputFactory factory = XMLInputFactory.newFactory();
+            factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+            factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+            xml = factory.createXMLStreamReader(sheet);
+            if (header) nextRow();
+        } catch (Exception ex) {
+            doClose();
+            throw ex;
+        }
+    }
 
-            // [수정] getStringCellValue() -> dataFormatter.formatCellValue() 사용
-            // 셀이 비어있거나 숫자여도 안전하게 String으로 가져옵니다.
-            String targetId = dataFormatter.formatCellValue(row.getCell(0));
-            String referenceDate = dataFormatter.formatCellValue(row.getCell(1));
-
-            List<Double> values = new ArrayList<>();
-            // Payload (데이터 값) 처리 (3번 열부터 26번 열까지)
-            for (int i = 3; i < 27; i++) {
-                Cell cell = row.getCell(i);
-                // 셀이 비어있으면 0.0, 아니면 숫자값 읽기
-                if (cell == null || cell.getCellType() == CellType.BLANK) {
-                    values.add(0.0);
-                } else {
-                    values.add(cell.getNumericCellValue());
+    // Preserve column offsets even when blank cells are absent from the XML.
+    private String[] nextRow() throws Exception {
+        String[] row = new String[27];
+        int column = -1;
+        String type = null;
+        while (xml.hasNext()) {
+            xml.next();
+            if (xml.isEndElement() && "row".equals(xml.getLocalName())) return row;
+            if (!xml.isStartElement()) continue;
+            switch (xml.getLocalName()) {
+                case "c" -> {
+                    type = xml.getAttributeValue(null, "t");
+                    String ref = xml.getAttributeValue(null, "r");
+                    column = ref == null ? column+1 : CellReference.convertColStringToIndex(
+                            ref.substring(0, letters(ref)));
+                }
+                case "v", "t" -> {
+                    if (column < 0 || column >= row.length) continue;
+                    String value = xml.getElementText();
+                    if ("s".equals(type)) value = strings.getItemAt(Integer.parseInt(value)).getString();
+                    if ("e".equals(type)) throw new IllegalStateException("Excel error: " + value);
+                    row[column] = row[column] == null ? value : row[column] + value;
                 }
             }
-
-            return DataPacket.builder()
-                    .targetId(targetId)
-                    .referenceDate(referenceDate)
-                    .type("STANDARD")
-                    .payload(values)
-                    .build();
         }
         return null;
+    }
+
+    private static int letters(String ref) {
+        int n = 0;
+        while (n < ref.length() && Character.isLetter(ref.charAt(n))) n++;
+        return n;
+    }
+
+    @Override
+    protected DataPacket doRead() throws Exception {
+        String[] row = nextRow();
+        if (row == null) return null;
+        if (row[0] == null || row[0].isBlank() || row[1] == null)
+            throw new IllegalStateException("Missing station or date at data row " + getCurrentItemCount());
+        var values = new ArrayList<Double>(Collections.nCopies(24, null));
+        for (int h=0; h<24; h++) {
+            String value = row[h+3];
+            if (value != null && !value.isBlank()) {
+                double number = Double.parseDouble(value);
+                if (!Double.isFinite(number)) throw new IllegalStateException("Non-finite observation");
+                values.set(h, number);
+            }
+        }
+        // Excel may serialize numeric YYYYMMDD cells in scientific notation.
+        String date = new java.math.BigDecimal(row[1]).toBigIntegerExact().toString();
+        if (date.length() != 8) throw new IllegalStateException("Expected YYYYMMDD: " + row[1]);
+        return DataPacket.builder().targetId(row[0])
+                .referenceDate(date).type("STANDARD").payload(values).build();
+    }
+
+    @Override
+    protected void doClose() throws Exception {
+        try (OPCPackage pkg = workbook; InputStream input = sheet) {
+            if (xml != null) xml.close();
+        } finally {
+            strings = null;
+            xml = null;
+            sheet = null;
+            workbook = null;
+        }
     }
 }

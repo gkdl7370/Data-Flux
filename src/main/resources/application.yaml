@@ -11,7 +11,7 @@ spring:
     jdbc:
       initialize-schema: always # 애플리케이션 실행 시 배치 운영을 위한 테이블 자동 생성
     job:
-      enabled: true # 서버 시작 시 모든 Job이 자동으로 실행되는 것을 방지합니다.
+      enabled: false # Explicitly opt in with --spring.batch.job.enabled=true and filePath=...
 
   # JPA 및 Hibernate 설정
   jpa:

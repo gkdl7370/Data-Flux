@@ -1,19 +1,19 @@
 # Data-Flux: 대용량 데이터 안정성 보장 ETL 파이프라인
 
-![Java](https://img.shields.io/badge/Java-17-orange) ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2.1-green) ![Spring Batch](https://img.shields.io/badge/Spring%20Batch-5.1-blue) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-blue) ![Testcontainers](https://img.shields.io/badge/Testcontainers-1.19.3-red)
+Java 17 · Spring Boot 3.2.1 · Spring Batch · Apache POI · PostgreSQL
 
 ## 📌 프로젝트 개요 (Overview)
 **Data-Flux**는 개인 사무 자동화를 위한 토이 프로젝트에서 시작하여 현재는 실제 업무에서 발생한 대용량 데이터 적재 문제를 해결하는 과정에서 점진적으로 발전시킨 ETL 파이프라인 아키텍처입니다.
 
-1개의 로우를 24개의 시계열 레코드로 정밀 분해(Decomposition)하고 JPA의 성능 한계를 JDBC Bulk Insert로 극복하여 **고속 적재와 확장성**을 동시에 확보
+하루치 관측값을 시간대별 최대 24건으로 변환합니다. PostgreSQL 실험에서 **XLSX 10만 행 → 240만 건**을 적재하고 관측소·시각·유형·측정값을 전수 검증했습니다. [측정 조건과 재현 방법](docs/benchmark.md)
 
 ---
 
 ## 🏗️ 시스템 아키텍처 및 흐름도 (Architectural Flow)
 
-1.  **Reader (Ingestion)**: `Apache POI`를 이용해 대용량 엑셀 원천 데이터를 스트리밍 방식으로 read
-2.  **Processor (Transformation)**: `DataPacket`의 페이로드를 검증하고 비즈니스 로직에 따라 1개의 행을 24개의 `DataPoint` 객체로 분해
-3.  **Writer (Persistence)**: 평탄화(Flattening)된 데이터를 `JdbcTemplate`을 통해 DB 엔진에 고속 벌크 적재
+1. **Reader**: XSSFReader와 StAX로 첫 시트의 XML을 순차적으로 읽습니다. 헤더는 명시적으로 지정합니다.
+2. **Processor**: 빈 관측값은 제외하되 실제 0과 이후 시간대의 위치는 보존합니다.
+3. **Writer**: 입력 100행을 한 트랜잭션으로 묶고 최대 2,400개의 관측값을 JdbcTemplate.batchUpdate로 저장합니다.
 
 ---
 
@@ -21,35 +21,29 @@
 
 ### 1. Hybrid Persistence Strategy (JDBC + JPA)
 * **문제**: JPA의 `IDENTITY` 전략은 Batch Insert를 지원하지 않아 대량 적재 시 성능 저하가 심각
-* **해결**: 적재(Write)는 **JDBC Bulk Update**로 속도를 극복하고 조회 및 관리(Read/Management)는 **Spring Data JPA**를 활용하여 개발 생산성을 확보
+* **해결**: 적재(Write)는 **JDBC Batch Insert**로 속도를 극복하고 조회 및 관리(Read/Management)는 **Spring Data JPA**를 활용하여 개발 생산성을 확보
 
 ### 2. 예비 인프라의 유지 (Service & Repository)
 * **이유**: 현재는 배치 중심이나 본 시스템은 향후 **실시간 관리 대시보드 및 API 서버**로의 확장을 목표로 하고 있음
 * **가치**: `DataPointService`와 `Repository`는 신규 API 개발 시 비즈니스 로직의 중복 없이 즉시 기능을 확장할 수 있도록 미리 형태만 작성
 
 ### 3. Chunk-oriented 아키텍처
-* **이유**: 수십만 건의 데이터를 List로 한 번에 처리할 경우 발생하는 OOM(Out Of Memory) 리스크를 차단
-* **가치**: 트랜잭션 범위를 일정 단위(Chunk)로 격리하여 메모리 점유율을 90% 이상 낮추고 안정성 극대화
----
+Chunk는 변환 중인 객체 수를 제한하지만 Workbook 전체를 읽는 비용까지 줄이지는 못합니다. 그래서 읽기 방식도 스트리밍으로 변경했습니다.
 
-## 📊 핵심 성능 지표 (Performance Benchmark)
-100,000행 × 24 DataPoint = 2,400,000건 / Batch size 1,000 기준
+## PostgreSQL 벤치마크
 
-| 측정 항목 | Legacy (List + JPA Save) | **Data-Flux (Chunk + JDBC)** | **개선율** |
-| :--- | :--- | :--- | :--- |
-| **메모리 점유** | 1GB+ (OOM 위험) | **100MB 미만 (일정 유지)** | ** 90% 절감** |
-| **적재 시간** | 120초 | **12초** | ** 약 10배 가속** |
-| **I/O 횟수** | 2,400,000회 (건별 통신) | **2,400회 (Batch 1,000 기준)** | ** 1,000배 감소** |
-| **가용성** | 에러 시 전체 중단 | **Skip/Retry 정책 적용** | ** 무중단 처리 가능** |
----
+| 측정 항목 | WorkbookFactory + JDBC | StAX + JDBC |
+|---|---:|---:|
+| 파일 열기부터 Job 종료까지 | 44.168초 (1회) | **25.450초** (4회 중앙값) |
+| JVM 사용 Heap 최대 표본 | 2,570.9 MiB | 87.8~101.9 MiB |
+| 검증된 DB 레코드 | 2,400,000건 | 2,400,000건 |
 
-## 🛠 Tech Stack
-* **Core**: Java 17, Spring Boot 3.2.1, Spring Batch 5.1.0
-* **Persistence**: Spring Data JPA, JdbcTemplate
-* **Database**: PostgreSQL 15, H2 (Test)
-* **Test**: Testcontainers (Real DB Integration), AssertJ
+두 방식 모두 JDBC 일괄 저장을 사용했습니다. 기존 1회 대비 소요 시간은 약 **42.4%** 줄었습니다. JPA 단건 저장과의 비교나 운영 실적은 아닙니다. [실행별 측정값과 한계](docs/benchmark.md)
 
----
+## 기술 스택
+* Java 17, Spring Boot 3.2.1, Spring Batch, Apache POI
+* Spring Data JPA, JdbcTemplate, PostgreSQL 17.2
+* JUnit 5, AssertJ, H2
 
 ## 🛠 핵심 기술 포인트 (Key Highlights)
 
@@ -59,13 +53,11 @@
 
 #### 2. JDBC Bulk Insert를 통한 성능 최적화
 * JPA `IDENTITY` 전략의 성능 한계를 극복하기 위해 `JdbcTemplate` 기반의 벌크 업데이트를 도입
-* 네트워크 왕복 비용을 획기적으로 줄여 대량 적재 시의 처리량(Throughput)을 보장
+* 입력 행 수와 실제 저장 건수를 분리해 검증합니다.
 
-#### 3. 무중단 가동을 위한 결함 허용(Fault Tolerance)
-* **Skip**: 포맷 에러 등 경미한 오류 발생 시 해당 항목을 격리하고 공정 지속
-* **Retry**: DB 데드락 등 일시적 장애 시 자동 재시도를 통해 트랜잭션 성공률 증대
-  
----
+#### 3. 오류 처리 및 재시작
+* 설정된 IllegalArgumentException은 최대 10건까지 건너뛰고 데드락에 대해 재시도합니다. 모든 오류를 무시하지 않습니다.
+* 마지막 커밋의 읽기 위치를 저장합니다. 동일 파일에서 재시작 시 앞부분을 다시 탐색하며, 새 Job 실행의 중복 저장까지 막지는 않습니다.
 
 ## 로드맵 및 향후 발전 방향 (Roadmap & Evolution)
 
@@ -78,34 +70,25 @@
 * **DataPointService (Intelligent Logic Layer)**:
     * 실시간으로 유입되는 불규칙한 데이터 포인트를 비즈니스 규칙에 따라 보정하거나 필터링하는 로직 추가
     * REST API와 결합하여 실시간 모니터링 및 대시보드에 즉각적인 데이터 피드 제공
-    
+
 * **DataPointRepository (Analytical Access Layer)**:
     * 대량의 시계열 데이터를 효율적으로 조회하기 위한 **인덱싱 최적화 및 파티셔닝 전략** 적용
     * 단순 CRUD를 넘어, 특정 기간의 트렌드 분석 및 통계 쿼리에 최적화된 **OLAP(Online Analytical Processing) 인터페이스**로 진화
 
 ### 3. 고성능 아키텍처의 지속적 강화
 * JDBC Bulk Insert를 통해 검증된 적재 성능을 바탕으로 데이터 유입량이 폭증하더라도 선형적인 성능 확장이 가능한 **수평적 확장(Scale-out)** 구조 지향
-  
+
 ---
 
-### 🚀 시작하기 (Getting Started)
+## 시작하기
+
 ```bash
-# 1. 저장소 복제
-git clone [https://github.com/gkdl7370/Data-Flux.git](https://github.com/gkdl7370/Data-Flux.git)
-
-# 2. 빌드 및 테스트 (Docker 실행 필요 - Testcontainers)
-./mvnw clean package
-
-# 3. 애플리케이션 실행
-java -jar target/Data-Flux-0.0.1-SNAPSHOT.jar
+git clone https://github.com/gkdl7370/Data-Flux.git
+cd Data-Flux
+./mvnw clean verify
 ```
 
----
+기본 검증은 H2 적재, 시계열 분해, 결측값·0 구분, 체크포인트 복원을 확인합니다. [GitHub Actions](.github/workflows/ci.yml)에서도 실행됩니다. 대용량 테스트는 별도 PostgreSQL을 준비하고 명시적으로 활성화해야 합니다.
 
-## 최근 정리한 부분
-
-실제 업무 데이터에 적용할 때 다시 확인해야 할 기준을 조금 더 명확히 정리했습니다.
-
-- `DataDecompositionProcessorTest`를 추가해 원본 1행이 시간대별 `DataPoint`로 분해되는 흐름을 검증했습니다.
-- GitHub Actions CI를 추가해 push/pull request 시 테스트가 실행되도록 했습니다.
-- 대용량 처리 결과를 다시 비교하기 위한 기준은 [벤치마크 정리 노트](docs/benchmark.md)에 정리했습니다.
+- [입력 규격, 실행 방법 및 벤치마크 기록](docs/benchmark.md)
+- [10만 행 생성 및 전수 검증 코드](src/test/java/com/flux/batch/ExcelPostgresBenchmarkTest.java)

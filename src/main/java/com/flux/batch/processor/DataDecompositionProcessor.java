@@ -18,7 +18,7 @@ public class DataDecompositionProcessor implements ItemProcessor<DataPacket, Lis
         List<DataPoint> decomposedList = new ArrayList<>();
 
         // DataPacket의 referenceDate ("YYYYMMDD")를 시각 객체로 변환
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyyMMdd");
+        DateTimeFormatter formatter = DateTimeFormatter.BASIC_ISO_DATE;
         LocalDate baseDate = LocalDate.parse(item.getReferenceDate(), formatter);
 
         // payload 리스트의 크기만큼 반복 (보통 24회)

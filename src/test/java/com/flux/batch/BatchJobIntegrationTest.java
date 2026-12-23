@@ -1,10 +1,6 @@
 package com.flux.batch;
 
 import com.flux.Data_Flux.DataFluxApplication;
-import com.flux.batch.config.DataIngestJobConfig;
-import com.flux.batch.processor.DataDecompositionProcessor;
-import com.flux.batch.reader.ExcelItemReader;
-import com.flux.batch.writer.BulkDataWriter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.batch.core.JobExecution;
@@ -14,8 +10,6 @@ import org.springframework.batch.test.JobLauncherTestUtils;
 import org.springframework.batch.test.context.SpringBatchTest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
 import org.springframework.test.context.ActiveProfiles;
 
 import java.io.File;
@@ -23,29 +17,15 @@ import java.io.File;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBatchTest
-@SpringBootTest(classes = {
-        DataFluxApplication.class,
-        DataIngestJobConfig.class,
-        ExcelItemReader.class,
-        DataDecompositionProcessor.class,
-        BulkDataWriter.class
-})
+@SpringBootTest(classes = DataFluxApplication.class)
 @ActiveProfiles("test")
 public class BatchJobIntegrationTest {
 
     @Autowired
     private JobLauncherTestUtils jobLauncherTestUtils;
 
-    @Configuration
-    static class TestConfig {
-        @Bean
-        public JobLauncherTestUtils jobLauncherTestUtils() {
-            return new JobLauncherTestUtils();
-        }
-    }
-
     @Autowired
-    private ExcelItemReader excelItemReader;
+    private org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     @Test
     @DisplayName("엑셀 파일을 읽어 DB에 적재")
@@ -53,10 +33,10 @@ public class BatchJobIntegrationTest {
         // given
         // 파일 경로 설정
         String filePath = new File("src/test/resources/sample.xlsx").getAbsolutePath();
-        excelItemReader.setFilePath(filePath);
 
         // when
         JobParameters jobParameters = new JobParametersBuilder()
+                .addString("filePath", filePath)
                 .addLong("time", System.currentTimeMillis())
                 .toJobParameters();
 
@@ -66,6 +46,9 @@ public class BatchJobIntegrationTest {
         assertThat(jobExecution.getExitStatus().getExitCode()).isEqualTo("COMPLETED");
 
         // DB 저장 확인
-        // assertThat(dataPointRepository.count()).isGreaterThan(0);
+        // sample.xlsx has three data rows, no header.
+        assertThat(jdbc.queryForObject("select count(*) from standard_data_points", Long.class)).isEqualTo(72);
+        assertThat(jdbc.queryForObject(
+                "select count(*) from standard_data_points where origin_id='SEOUL_01'", Long.class)).isEqualTo(24);
     }
 }
